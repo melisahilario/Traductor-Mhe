@@ -12,9 +12,9 @@ import android.os.Build
 import android.os.Bundle
 import android.os.PowerManager
 import android.provider.Settings
+import android.util.Log
 import androidx.core.content.ContextCompat
 import com.google.mlkit.common.model.DownloadConditions
-import com.google.mlkit.common.sdkinternal.MlKitContext
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
@@ -25,6 +25,7 @@ class MainActivity : FlutterActivity() {
     private val reqProjection = 1001
     private val reqNotifications = 1002
     private var pendingResult: MethodChannel.Result? = null
+    private val TAG = "MainActivity"
 
     private fun prefs(): SharedPreferences =
         getSharedPreferences("gt_prefs", Context.MODE_PRIVATE)
@@ -32,11 +33,34 @@ class MainActivity : FlutterActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
-        // Inicializar ML Kit explícitamente antes de cualquier uso
+        // Inicialización explícita de ML Kit: registrar manualmente los componentes internos
         try {
-            MlKitContext.initializeIfNeeded(applicationContext)
-        } catch (e: Exception) {
-            // Si falla, continuar; ML Kit podría auto-inicializarse después
+            val rid = Class.forName("com.google.mlkit.compat.Rid")
+            rid.getMethod("init", Context::class.java).invoke(null, applicationContext)
+        } catch (_: Throwable) {
+            // En integración normal con Gradle esta clase no existe, ignorar
+        }
+
+        try {
+            val ctxClass = Class.forName("com.google.mlkit.common.sdkinternal.MlKitContext")
+            val registrars = ArrayList<Any>()
+            registrars.add(
+                Class.forName("com.google.mlkit.common.internal.CommonComponentRegistrar")
+                    .getDeclaredConstructor().newInstance()
+            )
+            registrars.add(
+                Class.forName("com.google.mlkit.nl.translate.NaturalLanguageTranslateRegistrar")
+                    .getDeclaredConstructor().newInstance()
+            )
+            val m = ctxClass.getDeclaredMethod(
+                "initialize",
+                Context::class.java,
+                List::class.java
+            )
+            m.invoke(null, applicationContext, registrars)
+            Log.d(TAG, "ML Kit inicializado manualmente con registrars")
+        } catch (e: Throwable) {
+            Log.e(TAG, "Fallo en inicialización manual de ML Kit: ${e.message}", e)
         }
 
         if (Build.VERSION.SDK_INT >= 33 &&
@@ -125,7 +149,7 @@ class MainActivity : FlutterActivity() {
                                     translator.close()
                                     result.error("DOWNLOAD", e.message, null)
                                 }
-                        } catch (e: Exception) {
+                        } catch (e: Throwable) {
                             result.error("DOWNLOAD", "Error al crear traductor: ${e.message}", null)
                         }
                     }
