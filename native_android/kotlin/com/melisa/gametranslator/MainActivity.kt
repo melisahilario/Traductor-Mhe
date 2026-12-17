@@ -10,6 +10,7 @@ import android.media.projection.MediaProjectionManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.PowerManager
 import android.provider.Settings
 import androidx.core.content.ContextCompat
 import com.google.mlkit.common.model.DownloadConditions
@@ -53,13 +54,42 @@ class MainActivity : FlutterActivity() {
                         result.success(null)
                     }
 
+                    "isIgnoringBattery" -> {
+                        val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+                        result.success(pm.isIgnoringBatteryOptimizations(packageName))
+                    }
+
+                    "requestIgnoreBattery" -> {
+                        val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+                        if (!pm.isIgnoringBatteryOptimizations(packageName)) {
+                            val intent = Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS)
+                            intent.data = Uri.parse("package:$packageName")
+                            startActivity(intent)
+                        }
+                        result.success(null)
+                    }
+
+                    "openAppSettings" -> {
+                        startActivity(
+                            Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS)
+                                .setData(Uri.parse("package:$packageName"))
+                        )
+                        result.success(null)
+                    }
+
                     "getSettings" -> {
                         val p = prefs()
                         result.success(
                             mapOf(
                                 "source" to (p.getString("source", "en") ?: "en"),
                                 "target" to (p.getString("target", "es") ?: "es"),
-                                "mode" to (p.getString("mode", "overlay") ?: "overlay")
+                                "mode" to (p.getString("mode", "overlay") ?: "overlay"),
+                                "appLang" to (p.getString("appLang", "system") ?: "system"),
+                                "themeMode" to (p.getString("themeMode", "light") ?: "light"),
+                                "server" to (p.getString("server", "direct") ?: "direct"),
+                                "mergeParagraphs" to (p.getString("mergeParagraphs", "off") ?: "off"),
+                                "copyTranslations" to (p.getString("copyTranslations", "off") ?: "off"),
+                                "shareDialog" to (p.getString("shareDialog", "on") ?: "on")
                             )
                         )
                     }
@@ -69,6 +99,12 @@ class MainActivity : FlutterActivity() {
                             .putString("source", call.argument<String>("source") ?: "en")
                             .putString("target", call.argument<String>("target") ?: "es")
                             .putString("mode", call.argument<String>("mode") ?: "overlay")
+                            .putString("appLang", call.argument<String>("appLang") ?: "system")
+                            .putString("themeMode", call.argument<String>("themeMode") ?: "light")
+                            .putString("server", call.argument<String>("server") ?: "direct")
+                            .putString("mergeParagraphs", call.argument<String>("mergeParagraphs") ?: "off")
+                            .putString("copyTranslations", call.argument<String>("copyTranslations") ?: "off")
+                            .putString("shareDialog", call.argument<String>("shareDialog") ?: "on")
                             .apply()
                         result.success(true)
                     }
@@ -134,4 +170,3 @@ class MainActivity : FlutterActivity() {
         super.onActivityResult(requestCode, resultCode, data)
     }
 }
-

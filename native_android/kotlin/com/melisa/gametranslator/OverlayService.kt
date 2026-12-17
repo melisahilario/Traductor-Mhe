@@ -23,6 +23,7 @@ import android.os.IBinder
 import android.os.Looper
 import android.text.TextUtils
 import android.util.DisplayMetrics
+import android.util.Log
 import android.util.TypedValue
 import android.view.Display
 import android.view.Gravity
@@ -47,7 +48,6 @@ import com.google.mlkit.vision.text.latin.TextRecognizerOptions
 import kotlin.math.abs
 import kotlin.math.max
 
-/** Crea un traductor ML Kit a partir de códigos de idioma ("en", "es", ...). */
 fun buildTranslator(source: String, target: String): Translator {
     val s = TranslateLanguage.fromLanguageTag(source) ?: TranslateLanguage.ENGLISH
     val t = TranslateLanguage.fromLanguageTag(target) ?: TranslateLanguage.SPANISH
@@ -63,6 +63,7 @@ class OverlayService : Service() {
         const val ACTION_STOP = "gametranslator.STOP"
         const val EXTRA_RESULT_CODE = "resultCode"
         const val EXTRA_DATA = "data"
+        private const val TAG = "OverlayService"
         private const val CHANNEL_ID = "traductor"
         private const val LABEL_IDLE = "文A"
         private const val LABEL_BUSY = "…"
@@ -96,6 +97,7 @@ class OverlayService : Service() {
 
     private val projectionCallback = object : MediaProjection.Callback() {
         override fun onStop() {
+            Log.w(TAG, "MediaProjection detenido por el sistema")
             main.post { stopSelf() }
         }
     }
@@ -112,29 +114,30 @@ class OverlayService : Service() {
             stopSelf()
             return START_NOT_STICKY
         }
-        // Android exige llamar a startForeground antes de usar MediaProjection.
         startAsForeground()
-        if (projection != null) return START_NOT_STICKY
+        if (projection != null) return START_STICKY
 
         val data = readProjectionData(intent)
         val resultCode = intent?.getIntExtra(EXTRA_RESULT_CODE, 0) ?: 0
         if (data == null) {
+            Log.e(TAG, "No se recibió data de MediaProjection")
             stopSelf()
             return START_NOT_STICKY
         }
         try {
             val mpm = getSystemService(MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
             projection = mpm.getMediaProjection(resultCode, data)
-            // Android 14+: el callback debe registrarse antes de crear el VirtualDisplay.
             projection?.registerCallback(projectionCallback, main)
             setupCapture()
             createButton()
             running = true
+            Log.d(TAG, "Servicio iniciado correctamente")
         } catch (e: Exception) {
+            Log.e(TAG, "Error al iniciar: ${e.message}", e)
             Toast.makeText(this, "No se pudo iniciar: ${e.message}", Toast.LENGTH_LONG).show()
             stopSelf()
         }
-        return START_NOT_STICKY
+        return START_STICKY
     }
 
     @Suppress("DEPRECATION")
@@ -159,7 +162,7 @@ class OverlayService : Service() {
         val notification = builder
             .setSmallIcon(android.R.drawable.ic_dialog_info)
             .setContentTitle("Traductor activo")
-            .setContentText("Toca esta notificación para detenerlo")
+            .setContentText("Toca para detenerlo")
             .setContentIntent(stopIntent)
             .setOngoing(true)
             .build()
@@ -169,8 +172,6 @@ class OverlayService : Service() {
             startForeground(1, notification)
         }
     }
-
-    // ---------------------------------------------------------------- captura
 
     @Suppress("DEPRECATION")
     private fun readScreen(): IntArray {
@@ -193,7 +194,6 @@ class OverlayService : Service() {
         )
     }
 
-    /** Si la pantalla giró, ajusta el tamaño de captura. Devuelve true si hubo cambio. */
     private fun ensureCaptureSize(): Boolean {
         val (w, h, dpi) = readScreen()
         if (w == capW && h == capH) return false
@@ -221,12 +221,10 @@ class OverlayService : Service() {
         return cropped
     }
 
-    // ------------------------------------------------------- botón flotante
-
     private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
 
     private fun setLabel(label: String) {
-        button?.text = label
+        main.post { button?.text = label }
     }
 
     private fun createButton() {
@@ -291,19 +289,17 @@ class OverlayService : Service() {
         buttonParams = lp
     }
 
-    /** Vuelve a añadir el botón para que quede por encima de la traducción. */
     private fun bringButtonToFront() {
         val b = button ?: return
         val lp = buttonParams ?: return
         try {
             wm.removeView(b)
             wm.addView(b, lp)
-        } catch (e: Exception) {
-            // ignorar
-        }
+        } catch (_: Exception) {}
     }
 
     private fun onButtonTap() {
+        Log.d(TAG, "Botón pulsado: busy=$busy showing=$showing")
         if (busy) return
         if (showing) {
             clearOverlay()
@@ -312,13 +308,14 @@ class OverlayService : Service() {
         translateScreen()
     }
 
-    // ------------------------------------------------------ flujo principal
-
     private fun translateScreen() {
+        if (imageReader == null) {
+            abort("La captura no está lista")
+            return
+        }
         busy = true
         setLabel(LABEL_BUSY)
         val resized = ensureCaptureSize()
-        // Ocultamos el botón para que no salga en la captura.
         button?.visibility = View.INVISIBLE
         main.postDelayed({ grabFrame(0) }, if (resized) 600L else 250L)
     }
@@ -327,6 +324,7 @@ class OverlayService : Service() {
         val img = try {
             imageReader?.acquireLatestImage()
         } catch (e: Exception) {
+            Log.e(TAG, "Error acquireLatestImage", e)
             null
         }
         if (img == null) {
@@ -391,12 +389,12 @@ class OverlayService : Service() {
 
     private fun abort(msg: String) {
         busy = false
-        button?.visibility = View.VISIBLE
-        setLabel(LABEL_IDLE)
+        main.post {
+            button?.visibility = View.VISIBLE
+            setLabel(LABEL_IDLE)
+        }
         Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
     }
-
-    // ---------------------------------------------------------- traducción
 
     private fun showTranslations(blocks: List<Text.TextBlock>, results: List<String>, mode: String) {
         clearOverlay()
@@ -412,7 +410,6 @@ class OverlayService : Service() {
             PixelFormat.TRANSLUCENT
         )
         lp.gravity = Gravity.TOP or Gravity.START
-        // Android 12+ bloquea los toques que atraviesan overlays con alpha > 0.8.
         lp.alpha = 0.8f
         if (Build.VERSION.SDK_INT >= 28) {
             lp.layoutInDisplayCutoutMode =
@@ -493,16 +490,12 @@ class OverlayService : Service() {
         overlayRoot?.let {
             try {
                 wm.removeView(it)
-            } catch (e: Exception) {
-                // ignorar
-            }
+            } catch (_: Exception) {}
         }
         overlayRoot = null
         showing = false
         setLabel(LABEL_IDLE)
     }
-
-    // ------------------------------------------------------------- cierre
 
     override fun onDestroy() {
         running = false
@@ -511,9 +504,7 @@ class OverlayService : Service() {
         button?.let {
             try {
                 wm.removeView(it)
-            } catch (e: Exception) {
-                // ignorar
-            }
+            } catch (_: Exception) {}
         }
         button = null
         virtualDisplay?.release()
@@ -524,9 +515,7 @@ class OverlayService : Service() {
             try {
                 it.unregisterCallback(projectionCallback)
                 it.stop()
-            } catch (e: Exception) {
-                // ignorar
-            }
+            } catch (_: Exception) {}
         }
         projection = null
         translator?.close()
@@ -535,4 +524,3 @@ class OverlayService : Service() {
         super.onDestroy()
     }
 }
-
