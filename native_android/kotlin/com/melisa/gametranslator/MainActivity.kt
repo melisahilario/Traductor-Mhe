@@ -43,7 +43,6 @@ class MainActivity : FlutterActivity() {
             .setMethodCallHandler { call, result ->
                 when (call.method) {
                     "hasOverlayPermission" -> result.success(Settings.canDrawOverlays(this))
-
                     "requestOverlayPermission" -> {
                         startActivity(
                             Intent(
@@ -53,12 +52,10 @@ class MainActivity : FlutterActivity() {
                         )
                         result.success(null)
                     }
-
                     "isIgnoringBattery" -> {
                         val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
                         result.success(pm.isIgnoringBatteryOptimizations(packageName))
                     }
-
                     "requestIgnoreBattery" -> {
                         val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
                         if (!pm.isIgnoringBatteryOptimizations(packageName)) {
@@ -68,7 +65,6 @@ class MainActivity : FlutterActivity() {
                         }
                         result.success(null)
                     }
-
                     "openAppSettings" -> {
                         startActivity(
                             Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS)
@@ -76,7 +72,6 @@ class MainActivity : FlutterActivity() {
                         )
                         result.success(null)
                     }
-
                     "getSettings" -> {
                         val p = prefs()
                         result.success(
@@ -93,7 +88,6 @@ class MainActivity : FlutterActivity() {
                             )
                         )
                     }
-
                     "saveSettings" -> {
                         prefs().edit()
                             .putString("source", call.argument<String>("source") ?: "en")
@@ -108,7 +102,6 @@ class MainActivity : FlutterActivity() {
                             .apply()
                         result.success(true)
                     }
-
                     "downloadModel" -> {
                         val source = call.argument<String>("source") ?: "en"
                         val target = call.argument<String>("target") ?: "es"
@@ -123,16 +116,12 @@ class MainActivity : FlutterActivity() {
                                 result.error("DOWNLOAD", e.message, null)
                             }
                     }
-
                     "startOverlay" -> startProjection(result)
-
                     "stopOverlay" -> {
                         stopService(Intent(this, OverlayService::class.java))
                         result.success(true)
                     }
-
                     "isRunning" -> result.success(OverlayService.running)
-
                     else -> result.notImplemented()
                 }
             }
@@ -143,6 +132,12 @@ class MainActivity : FlutterActivity() {
             result.error("NO_OVERLAY", "Falta el permiso para mostrar sobre otras apps", null)
             return
         }
+        // Asegurar que el servicio foreground arranca ANTES de pedir MediaProjection
+        val preIntent = Intent(this, OverlayService::class.java).apply {
+            action = OverlayService.ACTION_PREPARE
+        }
+        ContextCompat.startForegroundService(this, preIntent)
+
         val mpm = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
         pendingResult = result
         startActivityForResult(mpm.createScreenCaptureIntent(), reqProjection)
@@ -162,6 +157,7 @@ class MainActivity : FlutterActivity() {
                 ContextCompat.startForegroundService(this, svc)
                 res?.success(true)
             } else {
+                stopService(Intent(this, OverlayService::class.java))
                 res?.success(false)
             }
             return

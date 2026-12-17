@@ -19,6 +19,7 @@ import android.media.projection.MediaProjection
 import android.media.projection.MediaProjectionManager
 import android.os.Build
 import android.os.Handler
+import android.os.HandlerThread
 import android.os.IBinder
 import android.os.Looper
 import android.text.TextUtils
@@ -59,6 +60,7 @@ fun buildTranslator(source: String, target: String): Translator {
 class OverlayService : Service() {
 
     companion object {
+        const val ACTION_PREPARE = "gametranslator.PREPARE"
         const val ACTION_START = "gametranslator.START"
         const val ACTION_STOP = "gametranslator.STOP"
         const val EXTRA_RESULT_CODE = "resultCode"
@@ -68,7 +70,7 @@ class OverlayService : Service() {
         private const val LABEL_IDLE = "文A"
         private const val LABEL_BUSY = "…"
         private const val LABEL_CLOSE = "✕"
-        private const val CAPTURE_TIMEOUT_MS = 6000L
+        private const val CAPTURE_TIMEOUT_MS = 5000L
 
         @Volatile
         var running = false
@@ -76,6 +78,8 @@ class OverlayService : Service() {
 
     private lateinit var wm: WindowManager
     private val main = Handler(Looper.getMainLooper())
+    private var captureThread: HandlerThread? = null
+    private var captureHandler: Handler? = null
 
     private var projection: MediaProjection? = null
     private var virtualDisplay: VirtualDisplay? = null
@@ -89,7 +93,7 @@ class OverlayService : Service() {
 
     private var busy = false
     private var showing = false
-    private var captureInProgress = false
+    private var waitingForFrame = false
     private var timeoutRunnable: Runnable? = null
 
     private var translator: Translator? = null
@@ -110,16 +114,24 @@ class OverlayService : Service() {
     override fun onCreate() {
         super.onCreate()
         wm = getSystemService(WINDOW_SERVICE) as WindowManager
+        captureThread = HandlerThread("CaptureThread").also { it.start() }
+        captureHandler = Handler(captureThread!!.looper)
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        if (intent?.action == ACTION_STOP) {
+        val action = intent?.action
+        if (action == ACTION_STOP) {
             stopSelf()
             return START_NOT_STICKY
         }
 
-        // Paso 1: iniciar foreground inmediatamente
+        // Siempre iniciar foreground primero (obligatorio Android 10+)
         startAsForeground()
+
+        if (action == ACTION_PREPARE) {
+            // Solo prepara el servicio foreground antes del diálogo de MediaProjection
+            return START_STICKY
+        }
 
         if (projection != null) return START_STICKY
 
@@ -131,26 +143,25 @@ class OverlayService : Service() {
             return START_NOT_STICKY
         }
 
-        // Paso 2: retraso de 300ms para asegurar que el estado foreground surta efecto
+        // Pequeño retraso para garantizar que el estado foreground está registrado
         main.postDelayed({
             try {
                 val mpm = getSystemService(MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
                 projection = mpm.getMediaProjection(resultCode, data)
+                if (projection == null) {
+                    throw IllegalStateException("MediaProjection nulo")
+                }
                 projection?.registerCallback(projectionCallback, main)
                 setupCapture()
                 createButton()
                 running = true
                 Log.d(TAG, "Servicio iniciado correctamente")
-            } catch (e: SecurityException) {
-                Log.e(TAG, "SecurityException: ${e.message}", e)
-                Toast.makeText(this, "Error de permisos de captura. Reinicia el traductor.", Toast.LENGTH_LONG).show()
-                stopSelf()
-            } catch (e: Exception) {
-                Log.e(TAG, "Error al iniciar: ${e.message}", e)
-                Toast.makeText(this, "No se pudo iniciar: ${e.message}", Toast.LENGTH_LONG).show()
+            } catch (e: Throwable) {
+                Log.e(TAG, "Error al iniciar captura: ${e.message}", e)
+                Toast.makeText(this, "Error al iniciar captura: ${e.message}", Toast.LENGTH_LONG).show()
                 stopSelf()
             }
-        }, 300L)
+        }, 400L)
 
         return START_STICKY
     }
@@ -202,10 +213,31 @@ class OverlayService : Service() {
         capW = w
         capH = h
         imageReader = ImageReader.newInstance(w, h, PixelFormat.RGBA_8888, 2)
+        imageReader?.setOnImageAvailableListener({ reader ->
+            try {
+                val img = reader.acquireLatestImage() ?: return@setOnImageAvailableListener
+                if (!waitingForFrame) {
+                    img.close()
+                    return@setOnImageAvailableListener
+                }
+                waitingForFrame = false
+                timeoutRunnable?.let { main.removeCallbacks(it) }
+                timeoutRunnable = null
+                val bmp = imageToBitmap(img)
+                main.post {
+                    busy = false
+                    recognize(bmp)
+                }
+            } catch (e: Throwable) {
+                Log.e(TAG, "Error en OnImageAvailable: ${e.message}", e)
+                main.post { abort("Error al procesar captura") }
+            }
+        }, captureHandler)
+
         virtualDisplay = projection!!.createVirtualDisplay(
             "traductor", w, h, dpi,
             DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
-            imageReader!!.surface, null, main
+            imageReader!!.surface, null, captureHandler
         )
     }
 
@@ -216,6 +248,26 @@ class OverlayService : Service() {
         capH = h
         imageReader?.close()
         imageReader = ImageReader.newInstance(w, h, PixelFormat.RGBA_8888, 2)
+        imageReader?.setOnImageAvailableListener({ reader ->
+            try {
+                val img = reader.acquireLatestImage() ?: return@setOnImageAvailableListener
+                if (!waitingForFrame) {
+                    img.close()
+                    return@setOnImageAvailableListener
+                }
+                waitingForFrame = false
+                timeoutRunnable?.let { main.removeCallbacks(it) }
+                timeoutRunnable = null
+                val bmp = imageToBitmap(img)
+                main.post {
+                    busy = false
+                    recognize(bmp)
+                }
+            } catch (e: Throwable) {
+                Log.e(TAG, "Error en OnImageAvailable (resize): ${e.message}", e)
+                main.post { abort("Error al procesar captura") }
+            }
+        }, captureHandler)
         virtualDisplay?.resize(w, h, dpi)
         virtualDisplay?.surface = imageReader!!.surface
         return true
@@ -314,8 +366,8 @@ class OverlayService : Service() {
     }
 
     private fun onButtonTap() {
-        Log.d(TAG, "Botón pulsado: busy=$busy showing=$showing captureInProgress=$captureInProgress")
-        if (busy || captureInProgress) return
+        Log.d(TAG, "Botón pulsado: busy=$busy showing=$showing waiting=$waitingForFrame")
+        if (busy || waitingForFrame) return
         if (showing) {
             clearOverlay()
             return
@@ -329,45 +381,27 @@ class OverlayService : Service() {
             return
         }
         busy = true
-        captureInProgress = true
+        waitingForFrame = true
         setLabel(LABEL_BUSY)
         val resized = ensureCaptureSize()
 
         val timeout = Runnable {
-            if (captureInProgress) {
-                Log.w(TAG, "Captura timeout")
+            if (waitingForFrame) {
+                waitingForFrame = false
                 abort("Tiempo de captura agotado. Intenta de nuevo.")
             }
         }
         timeoutRunnable = timeout
         main.postDelayed(timeout, CAPTURE_TIMEOUT_MS)
 
-        main.postDelayed({ grabFrame(0) }, if (resized) 600L else 250L)
-    }
-
-    private fun grabFrame(attempt: Int) {
-        if (!captureInProgress) return
-
-        val img = try {
-            imageReader?.acquireLatestImage()
-        } catch (e: Exception) {
-            Log.e(TAG, "Error acquireLatestImage", e)
-            null
-        }
-        if (img == null) {
-            if (attempt < 10) {
-                main.postDelayed({ grabFrame(attempt + 1) }, 150L)
-            } else {
-                abort("No se pudo capturar la pantalla (el juego podría bloquear la captura)")
+        // Si no llega ningún frame nuevo, forzamos una petición de frame
+        main.postDelayed({
+            if (waitingForFrame) {
+                try {
+                    imageReader?.acquireLatestImage()?.close()
+                } catch (_: Throwable) {}
             }
-            return
-        }
-
-        timeoutRunnable?.let { main.removeCallbacks(it) }
-        timeoutRunnable = null
-        captureInProgress = false
-        val bmp = imageToBitmap(img)
-        recognize(bmp)
+        }, if (resized) 500L else 200L)
     }
 
     private fun recognize(bmp: Bitmap) {
@@ -419,12 +453,10 @@ class OverlayService : Service() {
 
     private fun abort(msg: String) {
         busy = false
-        captureInProgress = false
+        waitingForFrame = false
         timeoutRunnable?.let { main.removeCallbacks(it) }
         timeoutRunnable = null
-        main.post {
-            setLabel(LABEL_IDLE)
-        }
+        main.post { setLabel(LABEL_IDLE) }
         Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
     }
 
@@ -531,7 +563,7 @@ class OverlayService : Service() {
 
     override fun onDestroy() {
         running = false
-        captureInProgress = false
+        waitingForFrame = false
         timeoutRunnable?.let { main.removeCallbacks(it) }
         timeoutRunnable = null
         main.removeCallbacksAndMessages(null)
@@ -556,6 +588,7 @@ class OverlayService : Service() {
         translator?.close()
         translator = null
         recognizer.close()
+        captureThread?.quitSafely()
         super.onDestroy()
     }
 }
