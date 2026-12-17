@@ -37,6 +37,7 @@ import android.widget.TextView
 import android.widget.Toast
 import com.google.android.gms.tasks.Tasks
 import com.google.mlkit.common.model.DownloadConditions
+import com.google.mlkit.common.sdkinternal.MlKitContext
 import com.google.mlkit.nl.translate.TranslateLanguage
 import com.google.mlkit.nl.translate.Translation
 import com.google.mlkit.nl.translate.Translator
@@ -110,6 +111,12 @@ class OverlayService : Service() {
 
     override fun onCreate() {
         super.onCreate()
+        // Inicializar ML Kit en este proceso (el servicio corre en un proceso separado)
+        try {
+            MlKitContext.initializeIfNeeded(applicationContext)
+        } catch (e: Throwable) {
+            Log.e(TAG, "Fallo al inicializar ML Kit en OverlayService: ${e.message}", e)
+        }
         wm = getSystemService(WINDOW_SERVICE) as WindowManager
         captureThread = HandlerThread("CaptureThread").also { it.start() }
         captureHandler = Handler(captureThread!!.looper)
