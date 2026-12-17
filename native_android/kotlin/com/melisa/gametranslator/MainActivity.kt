@@ -14,6 +14,7 @@ import android.os.PowerManager
 import android.provider.Settings
 import androidx.core.content.ContextCompat
 import com.google.mlkit.common.model.DownloadConditions
+import com.google.mlkit.common.sdkinternal.MlKitContext
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
@@ -30,6 +31,14 @@ class MainActivity : FlutterActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+
+        // Inicializar ML Kit explícitamente antes de cualquier uso
+        try {
+            MlKitContext.initializeIfNeeded(applicationContext)
+        } catch (e: Exception) {
+            // Si falla, continuar; ML Kit podría auto-inicializarse después
+        }
+
         if (Build.VERSION.SDK_INT >= 33 &&
             checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
         ) {
@@ -105,16 +114,20 @@ class MainActivity : FlutterActivity() {
                     "downloadModel" -> {
                         val source = call.argument<String>("source") ?: "en"
                         val target = call.argument<String>("target") ?: "es"
-                        val translator = buildTranslator(source, target)
-                        translator.downloadModelIfNeeded(DownloadConditions.Builder().build())
-                            .addOnSuccessListener {
-                                translator.close()
-                                result.success("ok")
-                            }
-                            .addOnFailureListener { e ->
-                                translator.close()
-                                result.error("DOWNLOAD", e.message, null)
-                            }
+                        try {
+                            val translator = buildTranslator(source, target)
+                            translator.downloadModelIfNeeded(DownloadConditions.Builder().build())
+                                .addOnSuccessListener {
+                                    translator.close()
+                                    result.success("ok")
+                                }
+                                .addOnFailureListener { e ->
+                                    translator.close()
+                                    result.error("DOWNLOAD", e.message, null)
+                                }
+                        } catch (e: Exception) {
+                            result.error("DOWNLOAD", "Error al crear traductor: ${e.message}", null)
+                        }
                     }
                     "startOverlay" -> startProjection(result)
                     "stopOverlay" -> {
@@ -132,13 +145,11 @@ class MainActivity : FlutterActivity() {
             result.error("NO_OVERLAY", "Falta el permiso para mostrar sobre otras apps", null)
             return
         }
-        // 1. Arrancar servicio foreground vacío antes de pedir MediaProjection
         val preIntent = Intent(this, OverlayService::class.java).apply {
             action = OverlayService.ACTION_PREPARE
         }
         ContextCompat.startForegroundService(this, preIntent)
 
-        // 2. Pedir captura de pantalla al sistema
         val mpm = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
         pendingResult = result
         startActivityForResult(mpm.createScreenCaptureIntent(), reqProjection)
