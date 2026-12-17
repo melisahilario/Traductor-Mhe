@@ -45,6 +45,7 @@ class _RootPageState extends State<RootPage> with WidgetsBindingObserver {
   bool _overlayOk = false;
   bool _running = false;
   bool _busy = false;
+  bool _modelDownloaded = false;
 
   String _source = 'en';
   String _target = 'es';
@@ -124,12 +125,34 @@ class _RootPageState extends State<RootPage> with WidgetsBindingObserver {
     ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(text)));
   }
 
+  Future<void> _downloadModel() async {
+    if (_source == _target) {
+      _msg('Elige idiomas distintos');
+      return;
+    }
+    setState(() => _busy = true);
+    try {
+      await _channel.invokeMethod(
+          'downloadModel', {'source': _source, 'target': _target});
+      setState(() => _modelDownloaded = true);
+      _msg('Idiomas descargados ✔');
+    } on PlatformException catch (e) {
+      _msg('Error al descargar: ${e.message}');
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
   Future<void> _toggle() async {
     if (_running) {
       await _channel.invokeMethod('stopOverlay');
     } else {
       if (_source == _target) {
         _msg('Elige idiomas distintos');
+        return;
+      }
+      if (!_overlayOk) {
+        await _channel.invokeMethod('requestOverlayPermission');
         return;
       }
       await _save();
@@ -144,103 +167,171 @@ class _RootPageState extends State<RootPage> with WidgetsBindingObserver {
     await _refresh();
   }
 
-  // ------------------------- PANEL INICIO -------------------------
+  // ------------------------- PANEL INICIO (Guía 4 pasos) -------------------------
 
   Widget _panelInicio() {
     return ListView(
       padding: const EdgeInsets.all(16),
       children: [
-        Card(
-          child: ListTile(
-            leading: Icon(
-              _overlayOk ? Icons.check_circle : Icons.warning_amber_rounded,
-              color: _overlayOk ? Colors.green : Colors.orange,
-            ),
-            title: const Text('Permiso para mostrar sobre otras apps'),
-            subtitle: Text(_overlayOk ? 'Concedido' : 'Falta concederlo'),
-            trailing: _overlayOk
-                ? null
-                : FilledButton(
-                    onPressed: () =>
-                        _channel.invokeMethod('requestOverlayPermission'),
-                    child: const Text('Conceder'),
+        const Text('Iniciar traducción de pantalla',
+            style: TextStyle(fontSize: 20, fontWeight: FontWeight.bold)),
+        const SizedBox(height: 12),
+        _stepCard(
+          '1. Toque el botón de inicio en Inicio para solicitar los permisos necesarios.',
+          child: Column(
+            children: [
+              const SizedBox(height: 12),
+              GestureDetector(
+                onTap: _toggle,
+                child: Container(
+                  width: 90,
+                  height: 90,
+                  decoration: const BoxDecoration(
+                    color: Colors.blue,
+                    shape: BoxShape.circle,
                   ),
+                  child: Icon(
+                    _running ? Icons.stop : Icons.play_arrow,
+                    color: Colors.white,
+                    size: 48,
+                  ),
+                ),
+              ),
+              const SizedBox(height: 8),
+              Text(
+                _running
+                    ? 'Detener traducción de pantalla'
+                    : 'Iniciar traducción de pantalla',
+                style: const TextStyle(color: Colors.grey),
+              ),
+              const SizedBox(height: 12),
+            ],
           ),
         ),
-        const SizedBox(height: 8),
-        Card(
-          child: Padding(
-            padding: const EdgeInsets.all(16),
+        _stepCard(
+          '2. Permita que Traducir pantalla se muestre sobre otras aplicaciones.',
+          child: Card(
+            child: ListTile(
+              leading: Icon(
+                _overlayOk ? Icons.check_circle : Icons.warning_amber_rounded,
+                color: _overlayOk ? Colors.green : Colors.orange,
+              ),
+              title: const Text('Permiso para mostrar sobre otras apps'),
+              subtitle: Text(_overlayOk ? 'Concedido' : 'Falta concederlo'),
+              trailing: _overlayOk
+                  ? null
+                  : FilledButton(
+                      onPressed: () =>
+                          _channel.invokeMethod('requestOverlayPermission'),
+                      child: const Text('Permitir acceso'),
+                    ),
+            ),
+          ),
+        ),
+        _stepCard(
+          '3. Confirme la solicitud de uso compartido de pantalla del sistema.',
+          child: const Card(
+            child: Padding(
+              padding: EdgeInsets.all(16),
+              child: Text(
+                'Al pulsar el botón de inicio, Android pedirá qué compartir. Elige "Toda la pantalla" y pulsa "Iniciar ahora".',
+                style: TextStyle(color: Colors.grey),
+              ),
+            ),
+          ),
+        ),
+        _stepCard(
+          '4. Seleccione los idiomas y use la burbuja flotante para traducir.',
+          child: Card(
             child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                const Text('Idiomas',
-                    style: TextStyle(fontWeight: FontWeight.bold)),
-                const SizedBox(height: 8),
-                const Text('El juego está en:'),
-                DropdownButton<String>(
-                  isExpanded: true,
-                  value: _source,
-                  items: _idiomas.entries
-                      .map((e) => DropdownMenuItem(
-                          value: e.key, child: Text(e.value)))
-                      .toList(),
-                  onChanged: _running
-                      ? null
-                      : (v) {
-                          if (v == null) return;
-                          setState(() => _source = v);
-                          _save();
-                        },
+                ListTile(
+                  title: const Text('Origen'),
+                  trailing: DropdownButton<String>(
+                    value: _source,
+                    items: _idiomas.entries
+                        .map((e) => DropdownMenuItem(
+                            value: e.key, child: Text(e.value)))
+                        .toList(),
+                    onChanged: _running
+                        ? null
+                        : (v) {
+                            if (v == null) return;
+                            setState(() => _source = v);
+                            _save();
+                          },
+                  ),
                 ),
-                const Text('Traducir a:'),
-                DropdownButton<String>(
-                  isExpanded: true,
-                  value: _target,
-                  items: _idiomas.entries
-                      .map((e) => DropdownMenuItem(
-                          value: e.key, child: Text(e.value)))
-                      .toList(),
-                  onChanged: _running
-                      ? null
-                      : (v) {
-                          if (v == null) return;
-                          setState(() => _target = v);
-                          _save();
-                        },
+                ListTile(
+                  title: const Text('Destino'),
+                  trailing: DropdownButton<String>(
+                    value: _target,
+                    items: _idiomas.entries
+                        .map((e) => DropdownMenuItem(
+                            value: e.key, child: Text(e.value)))
+                        .toList(),
+                    onChanged: _running
+                        ? null
+                        : (v) {
+                            if (v == null) return;
+                            setState(() => _target = v);
+                            _save();
+                          },
+                  ),
+                ),
+                const ListTile(
+                  title: Text('Acciones de la burbuja'),
+                  subtitle: Text(
+                      'Toque: traducir pantalla\nToque doble: traducir área\nMantener: abrir menú'),
+                ),
+                Padding(
+                  padding: const EdgeInsets.all(12),
+                  child: Row(
+                    children: [
+                      Expanded(
+                        child: OutlinedButton.icon(
+                          onPressed: _busy || _running ? null : _downloadModel,
+                          icon: _busy
+                              ? const SizedBox(
+                                  width: 16,
+                                  height: 16,
+                                  child: CircularProgressIndicator(strokeWidth: 2))
+                              : const Icon(Icons.download),
+                          label: const Text('Descargar idiomas'),
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: FilledButton(
+                          onPressed: _running ? null : _toggle,
+                          child: Text(_running ? 'Detener' : 'Traducir'),
+                        ),
+                      ),
+                    ],
+                  ),
                 ),
               ],
             ),
           ),
         ),
-        const SizedBox(height: 8),
-        FilledButton.icon(
-          onPressed: _overlayOk ? _toggle : null,
-          style: FilledButton.styleFrom(
-            padding: const EdgeInsets.symmetric(vertical: 18),
-            backgroundColor: _running ? Colors.red : null,
-          ),
-          icon: Icon(_running ? Icons.stop : Icons.play_arrow),
-          label: Text(
-            _running ? 'Detener traductor' : 'Iniciar traductor flotante',
-            style: const TextStyle(fontSize: 16),
-          ),
-        ),
-        const SizedBox(height: 16),
-        const Card(
-          child: Padding(
-            padding: EdgeInsets.all(16),
-            child: Text(
-              'Cómo se usa:\n'
-              '• Pulsa Iniciar. Android preguntará qué compartir: elige "Toda la pantalla".\n'
-              '• Abre tu juego. Verás un botón flotante "文A".\n'
-              '• Púlsalo para traducir lo que se ve. Púlsalo otra vez (✕) para quitar la traducción.\n'
-              '• Puedes arrastrar el botón a donde no moleste.',
-              style: TextStyle(height: 1.5),
-            ),
-          ),
-        ),
       ],
+    );
+  }
+
+  Widget _stepCard(String title, {required Widget child}) {
+    return Card(
+      margin: const EdgeInsets.only(bottom: 12),
+      child: Padding(
+        padding: const EdgeInsets.all(12),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(title, style: const TextStyle(fontWeight: FontWeight.bold)),
+            const SizedBox(height: 8),
+            child,
+          ],
+        ),
+      ),
     );
   }
 
@@ -304,7 +395,7 @@ class _RootPageState extends State<RootPage> with WidgetsBindingObserver {
                       shape: BoxShape.circle,
                     ),
                     child: Icon(
-                      _running ? Icons.stop : Icons.play_arrow,
+                      _running ? Icons.pause : Icons.play_arrow,
                       color: Colors.white,
                       size: 48,
                     ),
@@ -584,9 +675,9 @@ class _RootPageState extends State<RootPage> with WidgetsBindingObserver {
             ? 'Ajustes'
             : _tab == 1
                 ? 'Traducir pantalla'
-                : 'Traductor'),
+                : 'Iniciar traducción de pantalla'),
         actions: [
-          if (_tab == 1)
+          if (_tab == 1 || _tab == 0)
             IconButton(
               icon: const Icon(Icons.help_outline),
               onPressed: () {},

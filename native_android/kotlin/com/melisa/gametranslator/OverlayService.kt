@@ -70,7 +70,7 @@ class OverlayService : Service() {
         private const val LABEL_IDLE = "文A"
         private const val LABEL_BUSY = "…"
         private const val LABEL_CLOSE = "✕"
-        private const val CAPTURE_TIMEOUT_MS = 5000L
+        private const val CAPTURE_TIMEOUT_MS = 6000L
 
         @Volatile
         var running = false
@@ -125,11 +125,10 @@ class OverlayService : Service() {
             return START_NOT_STICKY
         }
 
-        // Siempre iniciar foreground primero (obligatorio Android 10+)
+        // Obligatorio: foreground antes de MediaProjection
         startAsForeground()
 
         if (action == ACTION_PREPARE) {
-            // Solo prepara el servicio foreground antes del diálogo de MediaProjection
             return START_STICKY
         }
 
@@ -143,7 +142,7 @@ class OverlayService : Service() {
             return START_NOT_STICKY
         }
 
-        // Pequeño retraso para garantizar que el estado foreground está registrado
+        // Retraso para asegurar estado foreground
         main.postDelayed({
             try {
                 val mpm = getSystemService(MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
@@ -161,7 +160,7 @@ class OverlayService : Service() {
                 Toast.makeText(this, "Error al iniciar captura: ${e.message}", Toast.LENGTH_LONG).show()
                 stopSelf()
             }
-        }, 400L)
+        }, 500L)
 
         return START_STICKY
     }
@@ -239,38 +238,6 @@ class OverlayService : Service() {
             DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
             imageReader!!.surface, null, captureHandler
         )
-    }
-
-    private fun ensureCaptureSize(): Boolean {
-        val (w, h, dpi) = readScreen()
-        if (w == capW && h == capH) return false
-        capW = w
-        capH = h
-        imageReader?.close()
-        imageReader = ImageReader.newInstance(w, h, PixelFormat.RGBA_8888, 2)
-        imageReader?.setOnImageAvailableListener({ reader ->
-            try {
-                val img = reader.acquireLatestImage() ?: return@setOnImageAvailableListener
-                if (!waitingForFrame) {
-                    img.close()
-                    return@setOnImageAvailableListener
-                }
-                waitingForFrame = false
-                timeoutRunnable?.let { main.removeCallbacks(it) }
-                timeoutRunnable = null
-                val bmp = imageToBitmap(img)
-                main.post {
-                    busy = false
-                    recognize(bmp)
-                }
-            } catch (e: Throwable) {
-                Log.e(TAG, "Error en OnImageAvailable (resize): ${e.message}", e)
-                main.post { abort("Error al procesar captura") }
-            }
-        }, captureHandler)
-        virtualDisplay?.resize(w, h, dpi)
-        virtualDisplay?.surface = imageReader!!.surface
-        return true
     }
 
     private fun imageToBitmap(img: Image): Bitmap {
@@ -383,7 +350,6 @@ class OverlayService : Service() {
         busy = true
         waitingForFrame = true
         setLabel(LABEL_BUSY)
-        val resized = ensureCaptureSize()
 
         val timeout = Runnable {
             if (waitingForFrame) {
@@ -394,14 +360,12 @@ class OverlayService : Service() {
         timeoutRunnable = timeout
         main.postDelayed(timeout, CAPTURE_TIMEOUT_MS)
 
-        // Si no llega ningún frame nuevo, forzamos una petición de frame
-        main.postDelayed({
-            if (waitingForFrame) {
-                try {
-                    imageReader?.acquireLatestImage()?.close()
-                } catch (_: Throwable) {}
-            }
-        }, if (resized) 500L else 200L)
+        // Forzar adquisición de frame en hilo de captura
+        captureHandler?.post {
+            try {
+                imageReader?.acquireLatestImage()?.close()
+            } catch (_: Throwable) {}
+        }
     }
 
     private fun recognize(bmp: Bitmap) {

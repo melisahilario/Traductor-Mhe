@@ -132,12 +132,13 @@ class MainActivity : FlutterActivity() {
             result.error("NO_OVERLAY", "Falta el permiso para mostrar sobre otras apps", null)
             return
         }
-        // Asegurar que el servicio foreground arranca ANTES de pedir MediaProjection
+        // 1. Arrancar servicio foreground vacío antes de pedir MediaProjection
         val preIntent = Intent(this, OverlayService::class.java).apply {
             action = OverlayService.ACTION_PREPARE
         }
         ContextCompat.startForegroundService(this, preIntent)
 
+        // 2. Pedir captura de pantalla al sistema
         val mpm = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
         pendingResult = result
         startActivityForResult(mpm.createScreenCaptureIntent(), reqProjection)
