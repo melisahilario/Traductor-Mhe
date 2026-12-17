@@ -68,7 +68,7 @@ class OverlayService : Service() {
         private const val LABEL_IDLE = "文A"
         private const val LABEL_BUSY = "…"
         private const val LABEL_CLOSE = "✕"
-        private const val CAPTURE_TIMEOUT_MS = 5000L
+        private const val CAPTURE_TIMEOUT_MS = 6000L
 
         @Volatile
         var running = false
@@ -90,7 +90,8 @@ class OverlayService : Service() {
     private var busy = false
     private var showing = false
     private var captureInProgress = false
-    private var captureTimeoutRunnable: Runnable? = null
+    private var pendingCaptureCallback: ((Bitmap?) -> Unit)? = null
+    private var timeoutRunnable: Runnable? = null
 
     private var translator: Translator? = null
     private var translatorKey = ""
@@ -118,10 +119,9 @@ class OverlayService : Service() {
             return START_NOT_STICKY
         }
 
-        // 第一步：立即启动前台服务，这是 Android 10+ 的强制要求
+        // 1. Obligatorio en Android 10+/14+: iniciar foreground antes de MediaProjection
         startAsForeground()
 
-        // 如果服务已经在运行，直接返回
         if (projection != null) return START_STICKY
 
         val data = readProjectionData(intent)
@@ -132,7 +132,6 @@ class OverlayService : Service() {
             return START_NOT_STICKY
         }
 
-        // 第二步：在前台服务已激活后，再获取 MediaProjection
         try {
             val mpm = getSystemService(MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
             projection = mpm.getMediaProjection(resultCode, data)
@@ -142,8 +141,8 @@ class OverlayService : Service() {
             running = true
             Log.d(TAG, "Servicio iniciado correctamente")
         } catch (e: SecurityException) {
-            Log.e(TAG, "SecurityException al obtener MediaProjection: ${e.message}", e)
-            Toast.makeText(this, "Error de permisos de captura. Reinicia la app.", Toast.LENGTH_LONG).show()
+            Log.e(TAG, "SecurityException: ${e.message}", e)
+            Toast.makeText(this, "Error de permisos de captura. Reinicia el traductor.", Toast.LENGTH_LONG).show()
             stopSelf()
         } catch (e: Exception) {
             Log.e(TAG, "Error al iniciar: ${e.message}", e)
@@ -329,17 +328,17 @@ class OverlayService : Service() {
         busy = true
         captureInProgress = true
         setLabel(LABEL_BUSY)
-        // 不隐藏按钮，只禁用点击（通过 busy 标志）
+        // NO se oculta el botón, solo cambia el texto y bloquea toques con busy
         val resized = ensureCaptureSize()
 
-        // 添加超时保护
-        captureTimeoutRunnable = Runnable {
+        val timeout = Runnable {
             if (captureInProgress) {
                 Log.w(TAG, "Captura timeout")
                 abort("Tiempo de captura agotado. Intenta de nuevo.")
             }
         }
-        main.postDelayed(captureTimeoutRunnable, CAPTURE_TIMEOUT_MS)
+        timeoutRunnable = timeout
+        main.postDelayed(timeout, CAPTURE_TIMEOUT_MS)
 
         main.postDelayed({ grabFrame(0) }, if (resized) 600L else 250L)
     }
@@ -354,16 +353,16 @@ class OverlayService : Service() {
             null
         }
         if (img == null) {
-            if (attempt < 8) {
-                main.postDelayed({ grabFrame(attempt + 1) }, 120L)
+            if (attempt < 10) {
+                main.postDelayed({ grabFrame(attempt + 1) }, 150L)
             } else {
                 abort("No se pudo capturar la pantalla (el juego podría bloquear la captura)")
             }
             return
         }
-        // 取消超时
-        captureTimeoutRunnable?.let { main.removeCallbacks(it) }
-        captureTimeoutRunnable = null
+
+        timeoutRunnable?.let { main.removeCallbacks(it) }
+        timeoutRunnable = null
         captureInProgress = false
         val bmp = imageToBitmap(img)
         recognize(bmp)
@@ -419,10 +418,9 @@ class OverlayService : Service() {
     private fun abort(msg: String) {
         busy = false
         captureInProgress = false
-        captureTimeoutRunnable?.let { main.removeCallbacks(it) }
-        captureTimeoutRunnable = null
+        timeoutRunnable?.let { main.removeCallbacks(it) }
+        timeoutRunnable = null
         main.post {
-            button?.visibility = View.VISIBLE
             setLabel(LABEL_IDLE)
         }
         Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
@@ -532,8 +530,8 @@ class OverlayService : Service() {
     override fun onDestroy() {
         running = false
         captureInProgress = false
-        captureTimeoutRunnable?.let { main.removeCallbacks(it) }
-        captureTimeoutRunnable = null
+        timeoutRunnable?.let { main.removeCallbacks(it) }
+        timeoutRunnable = null
         main.removeCallbacksAndMessages(null)
         clearOverlay()
         button?.let {
