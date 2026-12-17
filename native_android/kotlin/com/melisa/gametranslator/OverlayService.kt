@@ -68,6 +68,7 @@ class OverlayService : Service() {
         private const val LABEL_IDLE = "文A"
         private const val LABEL_BUSY = "…"
         private const val LABEL_CLOSE = "✕"
+        private const val CAPTURE_TIMEOUT_MS = 5000L
 
         @Volatile
         var running = false
@@ -88,6 +89,8 @@ class OverlayService : Service() {
 
     private var busy = false
     private var showing = false
+    private var captureInProgress = false
+    private var captureTimeoutRunnable: Runnable? = null
 
     private var translator: Translator? = null
     private var translatorKey = ""
@@ -114,7 +117,11 @@ class OverlayService : Service() {
             stopSelf()
             return START_NOT_STICKY
         }
+
+        // 第一步：立即启动前台服务，这是 Android 10+ 的强制要求
         startAsForeground()
+
+        // 如果服务已经在运行，直接返回
         if (projection != null) return START_STICKY
 
         val data = readProjectionData(intent)
@@ -124,6 +131,8 @@ class OverlayService : Service() {
             stopSelf()
             return START_NOT_STICKY
         }
+
+        // 第二步：在前台服务已激活后，再获取 MediaProjection
         try {
             val mpm = getSystemService(MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
             projection = mpm.getMediaProjection(resultCode, data)
@@ -132,6 +141,10 @@ class OverlayService : Service() {
             createButton()
             running = true
             Log.d(TAG, "Servicio iniciado correctamente")
+        } catch (e: SecurityException) {
+            Log.e(TAG, "SecurityException al obtener MediaProjection: ${e.message}", e)
+            Toast.makeText(this, "Error de permisos de captura. Reinicia la app.", Toast.LENGTH_LONG).show()
+            stopSelf()
         } catch (e: Exception) {
             Log.e(TAG, "Error al iniciar: ${e.message}", e)
             Toast.makeText(this, "No se pudo iniciar: ${e.message}", Toast.LENGTH_LONG).show()
@@ -299,8 +312,8 @@ class OverlayService : Service() {
     }
 
     private fun onButtonTap() {
-        Log.d(TAG, "Botón pulsado: busy=$busy showing=$showing")
-        if (busy) return
+        Log.d(TAG, "Botón pulsado: busy=$busy showing=$showing captureInProgress=$captureInProgress")
+        if (busy || captureInProgress) return
         if (showing) {
             clearOverlay()
             return
@@ -310,17 +323,30 @@ class OverlayService : Service() {
 
     private fun translateScreen() {
         if (imageReader == null) {
-            abort("La captura no está lista")
+            abort("La captura no está lista. Reinicia el traductor.")
             return
         }
         busy = true
+        captureInProgress = true
         setLabel(LABEL_BUSY)
+        // 不隐藏按钮，只禁用点击（通过 busy 标志）
         val resized = ensureCaptureSize()
-        button?.visibility = View.INVISIBLE
+
+        // 添加超时保护
+        captureTimeoutRunnable = Runnable {
+            if (captureInProgress) {
+                Log.w(TAG, "Captura timeout")
+                abort("Tiempo de captura agotado. Intenta de nuevo.")
+            }
+        }
+        main.postDelayed(captureTimeoutRunnable, CAPTURE_TIMEOUT_MS)
+
         main.postDelayed({ grabFrame(0) }, if (resized) 600L else 250L)
     }
 
     private fun grabFrame(attempt: Int) {
+        if (!captureInProgress) return
+
         val img = try {
             imageReader?.acquireLatestImage()
         } catch (e: Exception) {
@@ -335,8 +361,11 @@ class OverlayService : Service() {
             }
             return
         }
+        // 取消超时
+        captureTimeoutRunnable?.let { main.removeCallbacks(it) }
+        captureTimeoutRunnable = null
+        captureInProgress = false
         val bmp = imageToBitmap(img)
-        button?.visibility = View.VISIBLE
         recognize(bmp)
     }
 
@@ -389,6 +418,9 @@ class OverlayService : Service() {
 
     private fun abort(msg: String) {
         busy = false
+        captureInProgress = false
+        captureTimeoutRunnable?.let { main.removeCallbacks(it) }
+        captureTimeoutRunnable = null
         main.post {
             button?.visibility = View.VISIBLE
             setLabel(LABEL_IDLE)
@@ -499,6 +531,9 @@ class OverlayService : Service() {
 
     override fun onDestroy() {
         running = false
+        captureInProgress = false
+        captureTimeoutRunnable?.let { main.removeCallbacks(it) }
+        captureTimeoutRunnable = null
         main.removeCallbacksAndMessages(null)
         clearOverlay()
         button?.let {
