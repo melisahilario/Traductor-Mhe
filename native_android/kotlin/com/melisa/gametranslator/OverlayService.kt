@@ -31,7 +31,6 @@ import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
-import android.view.ViewTreeObserver
 import android.view.WindowManager
 import android.widget.FrameLayout
 import android.widget.TextView
@@ -93,8 +92,6 @@ class OverlayService : Service() {
 
     private var busy = false
     private var showing = false
-    private var waitingForFrame = false
-    private var timeoutRunnable: Runnable? = null
 
     private var translator: Translator? = null
     private var translatorKey = ""
@@ -125,7 +122,6 @@ class OverlayService : Service() {
             return START_NOT_STICKY
         }
 
-        // Obligatorio: foreground antes de MediaProjection
         startAsForeground()
 
         if (action == ACTION_PREPARE) {
@@ -142,7 +138,6 @@ class OverlayService : Service() {
             return START_NOT_STICKY
         }
 
-        // Retraso para asegurar estado foreground
         main.postDelayed({
             try {
                 val mpm = getSystemService(MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
@@ -212,27 +207,6 @@ class OverlayService : Service() {
         capW = w
         capH = h
         imageReader = ImageReader.newInstance(w, h, PixelFormat.RGBA_8888, 2)
-        imageReader?.setOnImageAvailableListener({ reader ->
-            try {
-                val img = reader.acquireLatestImage() ?: return@setOnImageAvailableListener
-                if (!waitingForFrame) {
-                    img.close()
-                    return@setOnImageAvailableListener
-                }
-                waitingForFrame = false
-                timeoutRunnable?.let { main.removeCallbacks(it) }
-                timeoutRunnable = null
-                val bmp = imageToBitmap(img)
-                main.post {
-                    busy = false
-                    recognize(bmp)
-                }
-            } catch (e: Throwable) {
-                Log.e(TAG, "Error en OnImageAvailable: ${e.message}", e)
-                main.post { abort("Error al procesar captura") }
-            }
-        }, captureHandler)
-
         virtualDisplay = projection!!.createVirtualDisplay(
             "traductor", w, h, dpi,
             DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
@@ -258,7 +232,11 @@ class OverlayService : Service() {
     private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
 
     private fun setLabel(label: String) {
-        main.post { button?.text = label }
+        main.post {
+            try {
+                button?.text = label
+            } catch (_: Throwable) {}
+        }
     }
 
     private fun createButton() {
@@ -309,7 +287,9 @@ class OverlayService : Service() {
                         if (moved) {
                             lp.x = startX + dx
                             lp.y = startY + dy
-                            wm.updateViewLayout(v, lp)
+                            try {
+                                wm.updateViewLayout(v, lp)
+                            } catch (_: Throwable) {}
                         }
                     }
                     MotionEvent.ACTION_UP -> if (!moved) onButtonTap()
@@ -318,7 +298,14 @@ class OverlayService : Service() {
             }
         })
 
-        wm.addView(tv, lp)
+        try {
+            wm.addView(tv, lp)
+        } catch (e: Throwable) {
+            Log.e(TAG, "Error al añadir botón", e)
+            Toast.makeText(this, "No se pudo crear la burbuja", Toast.LENGTH_LONG).show()
+            stopSelf()
+            return
+        }
         button = tv
         buttonParams = lp
     }
@@ -329,12 +316,12 @@ class OverlayService : Service() {
         try {
             wm.removeView(b)
             wm.addView(b, lp)
-        } catch (_: Exception) {}
+        } catch (_: Throwable) {}
     }
 
     private fun onButtonTap() {
-        Log.d(TAG, "Botón pulsado: busy=$busy showing=$showing waiting=$waitingForFrame")
-        if (busy || waitingForFrame) return
+        Log.d(TAG, "Botón pulsado: busy=$busy showing=$showing")
+        if (busy) return
         if (showing) {
             clearOverlay()
             return
@@ -348,43 +335,65 @@ class OverlayService : Service() {
             return
         }
         busy = true
-        waitingForFrame = true
         setLabel(LABEL_BUSY)
 
-        val timeout = Runnable {
-            if (waitingForFrame) {
-                waitingForFrame = false
-                abort("Tiempo de captura agotado. Intenta de nuevo.")
-            }
-        }
-        timeoutRunnable = timeout
-        main.postDelayed(timeout, CAPTURE_TIMEOUT_MS)
-
-        // Forzar adquisición de frame en hilo de captura
+        // Capturar frame en hilo de captura con timeout
         captureHandler?.post {
-            try {
-                imageReader?.acquireLatestImage()?.close()
-            } catch (_: Throwable) {}
+            var img: Image? = null
+            var attempts = 0
+            while (img == null && attempts < 15) {
+                try {
+                    img = imageReader?.acquireLatestImage()
+                    if (img == null) Thread.sleep(120)
+                } catch (e: Throwable) {
+                    Log.e(TAG, "acquireLatestImage error", e)
+                    break
+                }
+                attempts++
+            }
+
+            val bmp: Bitmap? = if (img != null) {
+                try {
+                    imageToBitmap(img)
+                } catch (e: Throwable) {
+                    Log.e(TAG, "imageToBitmap error", e)
+                    try { img.close() } catch (_: Throwable) {}
+                    null
+                }
+            } else null
+
+            main.post {
+                if (bmp == null) {
+                    abort("No se pudo capturar la pantalla")
+                } else {
+                    recognize(bmp)
+                }
+            }
         }
     }
 
     private fun recognize(bmp: Bitmap) {
-        recognizer.process(InputImage.fromBitmap(bmp, 0))
-            .addOnSuccessListener { text ->
-                bmp.recycle()
-                val blocks = text.textBlocks.filter { b ->
-                    b.boundingBox != null && b.text.length >= 2 && b.text.any { it.isLetter() }
+        try {
+            recognizer.process(InputImage.fromBitmap(bmp, 0))
+                .addOnSuccessListener { text ->
+                    try { bmp.recycle() } catch (_: Throwable) {}
+                    val blocks = text.textBlocks.filter { b ->
+                        b.boundingBox != null && b.text.length >= 2 && b.text.any { it.isLetter() }
+                    }
+                    if (blocks.isEmpty()) {
+                        abort("No encontré texto en pantalla")
+                    } else {
+                        translateBlocks(blocks)
+                    }
                 }
-                if (blocks.isEmpty()) {
-                    abort("No encontré texto en pantalla")
-                } else {
-                    translateBlocks(blocks)
+                .addOnFailureListener { e ->
+                    try { bmp.recycle() } catch (_: Throwable) {}
+                    abort("Error de OCR: ${e.message}")
                 }
-            }
-            .addOnFailureListener { e ->
-                bmp.recycle()
-                abort("Error de OCR: ${e.message}")
-            }
+        } catch (e: Throwable) {
+            try { bmp.recycle() } catch (_: Throwable) {}
+            abort("Error de OCR: ${e.message}")
+        }
     }
 
     private fun translateBlocks(blocks: List<Text.TextBlock>) {
@@ -417,57 +426,58 @@ class OverlayService : Service() {
 
     private fun abort(msg: String) {
         busy = false
-        waitingForFrame = false
-        timeoutRunnable?.let { main.removeCallbacks(it) }
-        timeoutRunnable = null
-        main.post { setLabel(LABEL_IDLE) }
-        Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
+        setLabel(LABEL_IDLE)
+        main.post {
+            try {
+                Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
+            } catch (_: Throwable) {}
+        }
     }
 
     private fun showTranslations(blocks: List<Text.TextBlock>, results: List<String>, mode: String) {
         clearOverlay()
-        val root = FrameLayout(this)
-        val lp = WindowManager.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT,
-            ViewGroup.LayoutParams.MATCH_PARENT,
-            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
-            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
-                WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
-                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
-                WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
-            PixelFormat.TRANSLUCENT
-        )
-        lp.gravity = Gravity.TOP or Gravity.START
-        lp.alpha = 0.8f
-        if (Build.VERSION.SDK_INT >= 28) {
-            lp.layoutInDisplayCutoutMode =
-                WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
-        }
-        wm.addView(root, lp)
-        overlayRoot = root
+        main.post {
+            try {
+                val root = FrameLayout(this)
+                val lp = WindowManager.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+                    WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                        WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
+                        WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+                    PixelFormat.TRANSLUCENT
+                )
+                lp.gravity = Gravity.TOP or Gravity.START
+                lp.alpha = 0.8f
+                if (Build.VERSION.SDK_INT >= 28) {
+                    lp.layoutInDisplayCutoutMode =
+                        WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+                }
+                wm.addView(root, lp)
+                overlayRoot = root
 
-        root.viewTreeObserver.addOnGlobalLayoutListener(object : ViewTreeObserver.OnGlobalLayoutListener {
-            override fun onGlobalLayout() {
-                root.viewTreeObserver.removeOnGlobalLayoutListener(this)
-                val loc = IntArray(2)
-                root.getLocationOnScreen(loc)
-                if (mode == "box") populateBox(root, results)
-                else populateOverlay(root, blocks, results, loc[0], loc[1])
+                if (mode == "box") {
+                    populateBox(root, results)
+                } else {
+                    populateOverlay(root, blocks, results)
+                }
+
+                showing = true
+                busy = false
+                setLabel(LABEL_CLOSE)
+                bringButtonToFront()
+            } catch (e: Throwable) {
+                Log.e(TAG, "Error al mostrar traducción: ${e.message}", e)
+                abort("Error al mostrar traducción: ${e.message}")
             }
-        })
-
-        showing = true
-        busy = false
-        setLabel(LABEL_CLOSE)
-        bringButtonToFront()
+        }
     }
 
     private fun populateOverlay(
         root: FrameLayout,
         blocks: List<Text.TextBlock>,
-        results: List<String>,
-        offX: Int,
-        offY: Int
+        results: List<String>
     ) {
         for (i in blocks.indices) {
             val box = blocks[i].boundingBox ?: continue
@@ -487,8 +497,8 @@ class OverlayService : Service() {
                 max(box.width() + dp(8), dp(60)),
                 max(box.height() + dp(4), dp(24))
             )
-            params.leftMargin = box.left - offX - dp(4)
-            params.topMargin = box.top - offY - dp(2)
+            params.leftMargin = box.left - dp(4)
+            params.topMargin = box.top - dp(2)
             root.addView(tv, params)
         }
     }
@@ -515,43 +525,39 @@ class OverlayService : Service() {
     }
 
     private fun clearOverlay() {
-        overlayRoot?.let {
+        main.post {
             try {
-                wm.removeView(it)
-            } catch (_: Exception) {}
+                overlayRoot?.let { wm.removeView(it) }
+            } catch (_: Throwable) {}
+            overlayRoot = null
+            showing = false
+            setLabel(LABEL_IDLE)
         }
-        overlayRoot = null
-        showing = false
-        setLabel(LABEL_IDLE)
     }
 
     override fun onDestroy() {
         running = false
-        waitingForFrame = false
-        timeoutRunnable?.let { main.removeCallbacks(it) }
-        timeoutRunnable = null
+        busy = false
         main.removeCallbacksAndMessages(null)
         clearOverlay()
-        button?.let {
-            try {
-                wm.removeView(it)
-            } catch (_: Exception) {}
-        }
+        try {
+            button?.let { wm.removeView(it) }
+        } catch (_: Throwable) {}
         button = null
-        virtualDisplay?.release()
+        try { virtualDisplay?.release() } catch (_: Throwable) {}
         virtualDisplay = null
-        imageReader?.close()
+        try { imageReader?.close() } catch (_: Throwable) {}
         imageReader = null
-        projection?.let {
-            try {
+        try {
+            projection?.let {
                 it.unregisterCallback(projectionCallback)
                 it.stop()
-            } catch (_: Exception) {}
-        }
+            }
+        } catch (_: Throwable) {}
         projection = null
-        translator?.close()
+        try { translator?.close() } catch (_: Throwable) {}
         translator = null
-        recognizer.close()
+        try { recognizer.close() } catch (_: Throwable) {}
         captureThread?.quitSafely()
         super.onDestroy()
     }
