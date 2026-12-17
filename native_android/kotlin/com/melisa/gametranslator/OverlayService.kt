@@ -90,7 +90,6 @@ class OverlayService : Service() {
     private var busy = false
     private var showing = false
     private var captureInProgress = false
-    private var pendingCaptureCallback: ((Bitmap?) -> Unit)? = null
     private var timeoutRunnable: Runnable? = null
 
     private var translator: Translator? = null
@@ -119,7 +118,7 @@ class OverlayService : Service() {
             return START_NOT_STICKY
         }
 
-        // 1. Obligatorio en Android 10+/14+: iniciar foreground antes de MediaProjection
+        // Paso 1: iniciar foreground inmediatamente
         startAsForeground()
 
         if (projection != null) return START_STICKY
@@ -132,23 +131,27 @@ class OverlayService : Service() {
             return START_NOT_STICKY
         }
 
-        try {
-            val mpm = getSystemService(MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
-            projection = mpm.getMediaProjection(resultCode, data)
-            projection?.registerCallback(projectionCallback, main)
-            setupCapture()
-            createButton()
-            running = true
-            Log.d(TAG, "Servicio iniciado correctamente")
-        } catch (e: SecurityException) {
-            Log.e(TAG, "SecurityException: ${e.message}", e)
-            Toast.makeText(this, "Error de permisos de captura. Reinicia el traductor.", Toast.LENGTH_LONG).show()
-            stopSelf()
-        } catch (e: Exception) {
-            Log.e(TAG, "Error al iniciar: ${e.message}", e)
-            Toast.makeText(this, "No se pudo iniciar: ${e.message}", Toast.LENGTH_LONG).show()
-            stopSelf()
-        }
+        // Paso 2: retraso de 300ms para asegurar que el estado foreground surta efecto
+        main.postDelayed({
+            try {
+                val mpm = getSystemService(MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+                projection = mpm.getMediaProjection(resultCode, data)
+                projection?.registerCallback(projectionCallback, main)
+                setupCapture()
+                createButton()
+                running = true
+                Log.d(TAG, "Servicio iniciado correctamente")
+            } catch (e: SecurityException) {
+                Log.e(TAG, "SecurityException: ${e.message}", e)
+                Toast.makeText(this, "Error de permisos de captura. Reinicia el traductor.", Toast.LENGTH_LONG).show()
+                stopSelf()
+            } catch (e: Exception) {
+                Log.e(TAG, "Error al iniciar: ${e.message}", e)
+                Toast.makeText(this, "No se pudo iniciar: ${e.message}", Toast.LENGTH_LONG).show()
+                stopSelf()
+            }
+        }, 300L)
+
         return START_STICKY
     }
 
@@ -328,7 +331,6 @@ class OverlayService : Service() {
         busy = true
         captureInProgress = true
         setLabel(LABEL_BUSY)
-        // NO se oculta el botón, solo cambia el texto y bloquea toques con busy
         val resized = ensureCaptureSize()
 
         val timeout = Runnable {
